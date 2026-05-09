@@ -7,7 +7,7 @@
 **/*.tar.gz
 **/playground
 **/wandb
-
+cache/
 /pyrightconfig.json
 
 # Byte-compiled / optimized / DLL files
