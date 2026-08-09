@@ -174,6 +174,7 @@ class RolloutCorrectionConfig(BaseConfig):
 
     rollout_is: Optional[str] = "sequence"
     rollout_is_threshold: str | float = 2.0
+    rollout_is_clip: bool = False
     rollout_is_batch_normalize: bool = False
     rollout_rs: Optional[str] = None
     rollout_rs_threshold: Optional[str | float] = None

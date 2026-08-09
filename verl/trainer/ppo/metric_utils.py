@@ -268,6 +268,48 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
     return metrics
 
 
+def compute_guide_metrics(batch: DataProto, alpha: float) -> dict[str, float]:
+    """Compute sparse-reward diagnostics for guide-policy rollouts."""
+    sequence_score = batch.batch["token_level_scores"].sum(-1).float()
+    response_mask = batch.batch["response_mask"].bool()
+    response_tokens = response_mask.sum().clamp_min(1)
+    positive = sequence_score > 0
+
+    uids = batch.non_tensor_batch.get("uid")
+    if uids is None:
+        raise ValueError("Guide metrics require per-prompt uid values.")
+
+    grouped_indices: dict[str, list[int]] = defaultdict(list)
+    for index, uid in enumerate(uids):
+        grouped_indices[str(uid)].append(index)
+
+    group_hits = []
+    group_variances = []
+    for indices in grouped_indices.values():
+        group_scores = sequence_score[indices]
+        group_hits.append((group_scores > 0).any().float())
+        group_variances.append(group_scores.var(unbiased=False))
+
+    hit_tensor = torch.stack(group_hits)
+    variance_tensor = torch.stack(group_variances)
+    metrics = {
+        "guide/alpha": float(alpha),
+        "guide/reward_mean": sequence_score.mean().item(),
+        "guide/positive_trajectory_ratio": positive.float().mean().item(),
+        "guide/positive_group_ratio": hit_tensor.mean().item(),
+        "guide/all_zero_group_ratio": (1.0 - hit_tensor).mean().item(),
+        "guide/group_reward_variance": variance_tensor.mean().item(),
+        "guide/reward_per_rollout_token": (sequence_score.sum() / response_tokens).item(),
+    }
+
+    if "advantages" in batch.batch:
+        advantage_nonzero = (batch.batch["advantages"].abs() > 1e-8) & response_mask
+        metrics["guide/nonzero_advantage_token_ratio"] = (
+            advantage_nonzero.sum() / response_tokens
+        ).item()
+    return metrics
+
+
 def compute_timing_metrics(batch: DataProto, timing_raw: dict[str, float]) -> dict[str, Any]:
     """
     Computes timing metrics for different processing stages in PPO training.

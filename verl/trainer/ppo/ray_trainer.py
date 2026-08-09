@@ -44,6 +44,7 @@ from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
+    compute_guide_metrics,
     compute_throughout_metrics,
     compute_timing_metrics,
     compute_variance_proxy_metrics,
@@ -62,6 +63,7 @@ from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path, should_save_ckpt_esi
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.debug import marked_timer
+from verl.utils.guide_lora import compute_guide_alpha, guide_lora_enabled
 from verl.utils.import_utils import load_class_from_fqn
 from verl.utils.metric import reduce_metrics
 from verl.utils.py_functional import rename_dict
@@ -511,7 +513,7 @@ class RayPPOTrainer:
         batch_reward = self.reward_loop_manager.compute_rm_score(batch)
         return batch_reward
 
-    def _validate(self, merged: bool = False):
+    def _validate(self, merged: bool = False, metric_scope: str | None = None):
         data_source_lst = []
         reward_extra_infos_dict: dict[str, list] = defaultdict(list)
 
@@ -634,9 +636,13 @@ class RayPPOTrainer:
                 "reward_extra_infos_dict": reward_extra_infos_dict,
             }
         data_sources = np.concatenate(data_source_lst, axis=0)
-        return self._val_metrics_update(data_sources, sample_uids, reward_extra_infos_dict, sample_turns)
+        return self._val_metrics_update(
+            data_sources, sample_uids, reward_extra_infos_dict, sample_turns, metric_scope=metric_scope
+        )
 
-    def _val_metrics_update(self, data_sources, sample_uids, reward_extra_infos_dict, sample_turns):
+    def _val_metrics_update(
+        self, data_sources, sample_uids, reward_extra_infos_dict, sample_turns, metric_scope: str | None = None
+    ):
         data_src2var2metric2val = process_validation_metrics(data_sources, sample_uids, reward_extra_infos_dict)
         metric_dict = {}
         for data_source, var2metric2val in data_src2var2metric2val.items():
@@ -655,6 +661,17 @@ class RayPPOTrainer:
                     pfx = f"{metric_sec}/{data_source}/{var_name}/{metric_name}"
                     metric_dict[pfx] = metric_val
 
+        if guide_lora_enabled(self.config.actor_rollout_ref.model):
+            rewards = np.asarray(reward_extra_infos_dict["reward"], dtype=np.float32)
+            scope = metric_scope or "composed"
+            scoped_metrics = {
+                f"val-{scope}/reward_mean": float(rewards.mean()),
+                f"val-{scope}/accuracy": float((rewards > 0).mean()),
+            }
+            if metric_scope is not None:
+                return scoped_metrics
+            metric_dict.update(scoped_metrics)
+
         if len(sample_turns) > 0:
             sample_turns = np.concatenate(sample_turns)
             metric_dict["val-aux/num_turns/min"] = sample_turns.min()
@@ -662,6 +679,27 @@ class RayPPOTrainer:
             metric_dict["val-aux/num_turns/mean"] = sample_turns.mean()
 
         return metric_dict
+
+    def _should_validate_guide_only(self) -> bool:
+        model_config = self.config.actor_rollout_ref.model
+        if not guide_lora_enabled(model_config):
+            return False
+        target_rank = int(model_config.get("lora", {}).get("rank", 0) or model_config.get("lora_rank", 0))
+        if target_rank <= 0:
+            return False
+        anneal_steps = int(self.config.actor_rollout_ref.model.guide_lora["anneal_steps"])
+        return self.global_steps <= anneal_steps
+
+    def _validate_guide_only(self) -> dict[str, float]:
+        self.checkpoint_manager.sleep_replicas()
+        self.checkpoint_manager.update_weights(
+            self.global_steps, use_guide=True, guide_only=True
+        )
+        try:
+            return self._validate(metric_scope="guide-only")
+        finally:
+            self.checkpoint_manager.sleep_replicas()
+            self.checkpoint_manager.update_weights(self.global_steps, use_guide=True)
 
     def _merge_validation_results(self, result_a, result_b):
         if result_a is None and result_b is None:
@@ -1295,7 +1333,8 @@ class RayPPOTrainer:
 
         # load checkpoint and update weights before doing anything
         self._load_checkpoint()
-        self.checkpoint_manager.update_weights(self.global_steps)
+        use_guide = guide_lora_enabled(self.config.actor_rollout_ref.model)
+        self.checkpoint_manager.update_weights(self.global_steps, use_guide=use_guide)
 
         current_epoch = self.global_steps // len(self.train_dataloader)
 
@@ -1303,6 +1342,8 @@ class RayPPOTrainer:
         # currently, we only support validation using the reward_function.
         if self.config.trainer.get("val_before_train", True):
             val_metrics = self._validate()
+            if self._should_validate_guide_only():
+                val_metrics.update(self._validate_guide_only())
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             logger.log(data=val_metrics, step=self.global_steps)
@@ -1437,7 +1478,22 @@ class RayPPOTrainer:
                     #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
                     rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
                     bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
-                    if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
+                    if use_guide:
+                        guide_config = self.config.actor_rollout_ref.model.guide_lora
+                        next_guide_alpha = compute_guide_alpha(
+                            global_step=self.global_steps,
+                            initial_alpha=float(guide_config.get("initial_alpha", 1.0)),
+                            anneal_steps=int(guide_config["anneal_steps"]),
+                            final_alpha=float(guide_config.get("final_alpha", 0.0)),
+                        )
+                        self.actor_rollout_wg.set_actor_guide_alpha(next_guide_alpha)
+                        if "rollout_log_probs" not in batch.batch:
+                            raise ValueError(
+                                "guide_lora requires actor_rollout_ref.rollout.calculate_log_probs=True"
+                            )
+                        # One PPO ratio: pi(theta, g_next) / pi(theta_old, g_current).
+                        batch.batch["old_log_probs"] = batch.batch["rollout_log_probs"].detach().clone()
+                    elif bypass_recomputing_logprobs:  # Use `rollout_log_probs`
                         from verl.trainer.ppo.rollout_corr_helper import apply_bypass_mode
 
                         apply_bypass_mode(
@@ -1515,6 +1571,7 @@ class RayPPOTrainer:
                         if (
                             rollout_corr_config is not None
                             and "rollout_log_probs" in batch.batch
+                            and not use_guide
                             and not bypass_recomputing_logprobs  # Only in decoupled mode
                         ):
                             from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
@@ -1598,6 +1655,9 @@ class RayPPOTrainer:
                         if is_last_step:
                             last_val_metrics = val_metrics
                     metrics.update(val_metrics)
+                    if self._should_validate_guide_only():
+                        with marked_timer("testing_guide_only", timing_raw, color="green"):
+                            metrics.update(self._validate_guide_only())
 
                 with marked_timer("stop_profile", timing_raw):
                     next_step_profile = (
@@ -1625,6 +1685,21 @@ class RayPPOTrainer:
                 )
                 # collect metrics
                 metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
+                if use_guide:
+                    guide_config = self.config.actor_rollout_ref.model.guide_lora
+                    guide_alpha = compute_guide_alpha(
+                        global_step=max(self.global_steps - 1, 0),
+                        initial_alpha=float(guide_config.get("initial_alpha", 1.0)),
+                        anneal_steps=int(guide_config["anneal_steps"]),
+                        final_alpha=float(guide_config.get("final_alpha", 0.0)),
+                    )
+                    metrics.update(compute_guide_metrics(batch=batch, alpha=guide_alpha))
+                    metrics["guide/next_alpha"] = compute_guide_alpha(
+                        global_step=self.global_steps,
+                        initial_alpha=float(guide_config.get("initial_alpha", 1.0)),
+                        anneal_steps=int(guide_config["anneal_steps"]),
+                        final_alpha=float(guide_config.get("final_alpha", 0.0)),
+                    )
                 # GDPO per-component reward metrics
                 gdpo_reward_keys = self.config.algorithm.get("gdpo_reward_keys", None)
                 if gdpo_reward_keys and self.config.algorithm.adv_estimator in ("gdpo", AdvantageEstimator.GDPO):

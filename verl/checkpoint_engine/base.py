@@ -417,16 +417,24 @@ class CheckpointEngineManager:
         await asyncio.gather(*[r.wake_up() for r in self.replicas])
 
     @auto_await
-    async def update_weights(self, global_steps: int = None):
+    async def update_weights(
+        self, global_steps: int = None, use_guide: bool = True, guide_only: bool = False
+    ):
         """Update weights from trainer to rollout replicas.
 
         Args:
             global_steps: The global steps of the trainer.
+            use_guide: Whether to include the frozen guide adapter.
+            guide_only: Whether to zero the target adapter and evaluate only base plus guide.
         """
 
         # 0. update weights for sync training with colocated trainer and rollout
         if self.backend == "naive":
-            ray.get(self.trainer.update_weights(global_steps=global_steps))
+            ray.get(
+                self.trainer.update_weights(
+                    global_steps=global_steps, use_guide=use_guide, guide_only=guide_only
+                )
+            )
             return
 
         # 1. abort and save all unfinished requests for partial rollout
@@ -446,7 +454,12 @@ class CheckpointEngineManager:
         self.build_process_group(rollout)
 
         # 5. update weights of all workers
-        ray.get(trainer.update_weights(global_steps=global_steps) + rollout.update_weights(global_steps=global_steps))
+        ray.get(
+            trainer.update_weights(
+                global_steps=global_steps, use_guide=use_guide, guide_only=guide_only
+            )
+            + rollout.update_weights(global_steps=global_steps)
+        )
 
         # 6. finalize all workers
         ray.get(

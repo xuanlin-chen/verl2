@@ -19,7 +19,7 @@ import gc
 import logging
 import os
 import warnings
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Callable, ContextManager, Optional
 
 import torch
@@ -58,6 +58,16 @@ from verl.utils.fsdp_utils import (
     offload_fsdp_model_to_cpu,
     offload_fsdp_optimizer,
     replace_lora_wrapper,
+)
+from verl.utils.guide_lora import (
+    attach_frozen_guide_lora,
+    compose_guide_lora,
+    compute_guide_alpha,
+    disable_frozen_guide_lora,
+    guide_lora_enabled,
+    load_guide_lora,
+    map_guide_lora_to_weights,
+    set_frozen_guide_alpha,
 )
 from verl.utils.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.py_functional import convert_to_regular_types
@@ -328,6 +338,27 @@ class FSDPEngine(BaseEngine):
 
         return module
 
+    def _attach_guide_lora(self, module):
+        if not guide_lora_enabled(self.model_config) or self.engine_config.forward_only:
+            return module
+
+        from verl.utils.fs import copy_to_local
+
+        guide_path = copy_to_local(
+            self.model_config.guide_lora["adapter_path"], use_shm=self.model_config.use_shm
+        )
+        guide_config, guide_params = load_guide_lora(guide_path)
+        configured_rank = int(self.model_config.guide_lora["rank"])
+        actual_rank = int(guide_config.r)
+        if configured_rank != actual_rank:
+            raise ValueError(
+                "guide_lora.rank must match the adapter rank: "
+                f"configured={configured_rank}, adapter={actual_rank}."
+            )
+        attach_frozen_guide_lora(module, guide_config, guide_params)
+        self._guide_lora_cache = (guide_config, guide_params)
+        return module
+
     def _build_fsdp_module(self, module):
         # TODO(ziheng): need to improve
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
@@ -538,6 +569,7 @@ class FSDPEngine(BaseEngine):
         # Apply LoRA adapters if low-rank adaptation is enabled
         if self._is_lora:
             module = self._build_lora_module(module)
+        module = self._attach_guide_lora(module)
 
         # Apply QAT before FSDP wrapping (training only)
         if self._qat_enabled and not self.engine_config.forward_only:
@@ -781,7 +813,18 @@ class FSDPEngine(BaseEngine):
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(self.optimizer)
 
-    def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+    def get_per_tensor_param(
+        self,
+        layered_summon=False,
+        base_sync_done=False,
+        global_steps=0,
+        use_guide=True,
+        guide_only=False,
+        **kwargs,
+    ):
+        if guide_only and not use_guide:
+            raise ValueError("guide_only weight export requires use_guide=True.")
+
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
 
         load_fsdp_model_to_gpu(self.module)
@@ -789,6 +832,7 @@ class FSDPEngine(BaseEngine):
         log_gpu_memory_usage("After load_fsdp_model_to_gpu", logger=logger)
 
         peft_config = None
+        full_guide = None
         merge_lora = self.model_config.lora.get("merge", False)
 
         peft_model = getattr(self.module, "_fsdp_wrapped_module", self.module)
@@ -802,14 +846,59 @@ class FSDPEngine(BaseEngine):
                 )
                 if not base_sync_done:
                     params = {replace_lora_wrapper(k, peft_config): v for k, v in params.items()}
+                elif use_guide and guide_lora_enabled(self.model_config):
+                    guide_config = self.model_config.guide_lora
+                    if guide_only:
+                        params = {name: torch.zeros_like(param) for name, param in params.items()}
+                    alpha = compute_guide_alpha(
+                        global_step=global_steps,
+                        initial_alpha=float(guide_config.get("initial_alpha", 1.0)),
+                        anneal_steps=int(guide_config["anneal_steps"]),
+                        final_alpha=float(guide_config.get("final_alpha", 0.0)),
+                    )
+                    if alpha > 0:
+                        if not hasattr(self, "_guide_lora_cache"):
+                            from verl.utils.fs import copy_to_local
+
+                            adapter_path = copy_to_local(
+                                guide_config["adapter_path"], use_shm=self.model_config.use_shm
+                            )
+                            self._guide_lora_cache = load_guide_lora(adapter_path)
+                        guide_peft_config, guide_params = self._guide_lora_cache
+                        params, peft_config = compose_guide_lora(
+                            params, peft_config, guide_params, guide_peft_config, alpha
+                        )
             else:  # merge lora
                 with merged_lora_context(self.module, backup_adapters=True):
                     params = self.module.state_dict()
                     params = normalize_peft_param_name(params)
         else:
+            if guide_only:
+                raise ValueError("guide-only validation is unavailable for full-parameter RL.")
             params = self.module.state_dict()
+            if use_guide and guide_lora_enabled(self.model_config):
+                guide_config = self.model_config.guide_lora
+                alpha = compute_guide_alpha(
+                    global_step=global_steps,
+                    initial_alpha=float(guide_config.get("initial_alpha", 1.0)),
+                    anneal_steps=int(guide_config["anneal_steps"]),
+                    final_alpha=float(guide_config.get("final_alpha", 0.0)),
+                )
+                if alpha > 0:
+                    if not hasattr(self, "_guide_lora_cache"):
+                        from verl.utils.fs import copy_to_local
+
+                        adapter_path = copy_to_local(
+                            guide_config["adapter_path"], use_shm=self.model_config.use_shm
+                        )
+                        self._guide_lora_cache = load_guide_lora(adapter_path)
+                    full_guide = (*self._guide_lora_cache, alpha)
 
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+        guide_weights = {}
+        if full_guide is not None:
+            guide_peft_config, guide_params, alpha = full_guide
+            guide_weights = map_guide_lora_to_weights(params.keys(), guide_peft_config, guide_params)
 
         log_gpu_memory_usage("Before offload_fsdp_model_to_cpu", logger=logger)
         if self._is_offload_param:
@@ -820,16 +909,22 @@ class FSDPEngine(BaseEngine):
             per_tensor_param = params.items()
         else:
             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
-            # TODO: cast fp32 to bf16 to reduce weight sync overhead, need more fine-grained control, e.g MoE gate
-            per_tensor_param = (
-                (
-                    name,
-                    param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
-                    if isinstance(param, DTensor)
-                    else param,
-                )
-                for name, param in params.items()
-            )
+
+            def materialize_params():
+                for name, param in params.items():
+                    if isinstance(param, DTensor):
+                        param = param.to(device, non_blocking=True).full_tensor().to(
+                            torch.bfloat16, non_blocking=True
+                        )
+                    guide_weight = guide_weights.get(name)
+                    if guide_weight is not None:
+                        guide_a, guide_b, scaling = guide_weight
+                        guide_a = guide_a.to(device=param.device, dtype=param.dtype, non_blocking=True)
+                        guide_b = guide_b.to(device=param.device, dtype=param.dtype, non_blocking=True)
+                        param = param + torch.matmul(guide_b, guide_a) * (scaling * alpha)
+                    yield name, param
+
+            per_tensor_param = materialize_params()
 
         if self._qat_enabled:
             from verl.utils.qat.quantizer import QATQuantizer
@@ -856,8 +951,19 @@ class FSDPEngine(BaseEngine):
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
 
+    def set_guide_alpha(self, alpha: float) -> None:
+        """Select the differentiable actor-side guide coefficient."""
+        set_frozen_guide_alpha(self.module, alpha)
+
+    @contextmanager
     def disable_adapter(self) -> ContextManager:
-        return self.module.disable_adapter()
+        # PEFT only disables its own target adapter. The frozen guide is a
+        # forward hook, so disable it when this actor computes the base/ref policy.
+        target_context = (
+            self.module.disable_adapter() if hasattr(self.module, "disable_adapter") else nullcontext()
+        )
+        with target_context, disable_frozen_guide_lora(self.module):
+            yield
 
 
 class EngineEvalModeCtx(BaseEngineCtx):

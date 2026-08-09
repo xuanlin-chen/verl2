@@ -54,6 +54,11 @@ exclude_modules: null
 # Path to pre-trained LoRA adapter to load for continued training
 lora_adapter_path: null
 
+# Frozen SFT LoRA composed with the trainable RL LoRA in actor and rollout policies.
+# Required keys when enabled: adapter_path, rank, initial_alpha, anneal_steps.
+# Optional final_alpha defaults to 0 and is held constant after anneal_steps.
+guide_lora: {}
+
 # whether to use liger. Only valid when we use hf model definition
 use_liger: False
 

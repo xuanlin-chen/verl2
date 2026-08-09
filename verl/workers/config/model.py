@@ -133,6 +133,10 @@ class HFModelConfig(BaseConfig):
 
     # path to pre-trained LoRA adapter to load for continued training
     lora_adapter_path: Optional[str] = None
+
+    # Optional frozen SFT LoRA composed with a LoRA or full-parameter target.
+    # It is a differentiable actor branch but is excluded from optimization/checkpoints.
+    guide_lora: dict[str, Any] = field(default_factory=dict)
     use_liger: bool = False
 
     use_fused_kernels: bool = False

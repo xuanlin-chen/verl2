@@ -183,17 +183,41 @@ def validate_config(
 
     # check eval config
     if config.actor_rollout_ref.rollout.val_kwargs.do_sample:
-        assert config.actor_rollout_ref.rollout.temperature > 0, (
+        assert config.actor_rollout_ref.rollout.val_kwargs.temperature > 0, (
             "validation gen temperature should be greater than 0 when enabling do_sample"
         )
 
+    # Validate the frozen-guide path before expensive model and rollout startup.
+    from verl.utils.guide_lora import compute_guide_alpha, get_rollout_lora_rank, guide_lora_enabled
+
+    if guide_lora_enabled(config.actor_rollout_ref.model):
+        model_config = config.actor_rollout_ref.model
+        guide_config = model_config.guide_lora
+        if config.actor_rollout_ref.actor.strategy != "fsdp":
+            raise ValueError("guide_lora currently supports only the FSDP actor strategy.")
+        if model_config.lora.get("merge", False):
+            raise ValueError("guide_lora requires non-merged target LoRA weight synchronization.")
+        if int(guide_config.get("rank", 0)) <= 0:
+            raise ValueError("guide_lora.rank must be positive.")
+        if config.actor_rollout_ref.rollout.name not in ("vllm", "sglang"):
+            raise ValueError("guide_lora rollout currently supports only vLLM or SGLang.")
+        if config.actor_rollout_ref.rollout.checkpoint_engine.backend != "naive":
+            raise ValueError(
+                "guide_lora currently requires rollout.checkpoint_engine.backend=naive so composed "
+                "PEFT config and base/adapter synchronization remain paired."
+            )
+        if not config.actor_rollout_ref.rollout.calculate_log_probs:
+            raise ValueError("guide_lora requires rollout.calculate_log_probs=True for the single PPO ratio.")
+        compute_guide_alpha(
+            global_step=0,
+            initial_alpha=float(guide_config.get("initial_alpha", 1.0)),
+            anneal_steps=int(guide_config["anneal_steps"]),
+            final_alpha=float(guide_config.get("final_alpha", 0.0)),
+        )
+
     # check LoRA rank in vLLM
-    lora_config = config.actor_rollout_ref.model.get("lora", {})
-    lora_rank = lora_config.get("rank", 0)
-    if lora_rank <= 0:
-        lora_rank = config.actor_rollout_ref.model.get("lora_rank", 0)
-    if lora_config.get("merge", False):
-        lora_rank = 0
+
+    lora_rank = get_rollout_lora_rank(config.actor_rollout_ref.model)
     if lora_rank > 0 and config.actor_rollout_ref.rollout.name == "vllm":
         from verl.workers.rollout.vllm_rollout.utils import get_vllm_max_lora_rank
 

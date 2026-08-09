@@ -71,6 +71,10 @@ if __name__ == "__main__":
             data = {
                 "data_source": data_source,
                 "prompt": [{"role": "user", "content": question}],
+                "messages": [
+                    {"role": "user", "content": question},
+                    {"role": "assistant", "content": answer},
+                ],
                 "ability": "math",
                 "reward_model": {"style": "rule", "ground_truth": solution},
                 "extra_info": {"split": split, "index": idx},

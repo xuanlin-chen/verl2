@@ -649,6 +649,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def set_actor_guide_alpha(self, alpha: float):
+        """Set the frozen guide coefficient used by the actor forward pass."""
+        assert "actor" in self.role, "set_actor_guide_alpha only supports the actor role"
+        self.actor.engine.set_guide_alpha(alpha)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
         assert "actor" in self.role, "load_checkpoint only support actor role"
         self.actor.load_checkpoint(local_path, hdfs_path, del_local_after_load)
@@ -659,7 +665,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
-    async def update_weights(self, global_steps: int = None):
+    async def update_weights(
+        self, global_steps: int = None, use_guide: bool = True, guide_only: bool = False
+    ):
         """Update weights from trainer to rollout.
 
         1. For sync training with colocated trainer and rollout, update rollout directly from model engine.
@@ -674,7 +682,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 0. send_weights only for async training with disaggregated trainer and rollout
         if self.config.rollout.checkpoint_engine.backend != "naive":
-            per_tensor_param, _ = self.actor.engine.get_per_tensor_param()
+            per_tensor_param, _ = self.actor.engine.get_per_tensor_param(
+                base_sync_done=True,
+                global_steps=global_steps,
+                use_guide=use_guide,
+                guide_only=guide_only,
+            )
             await self.checkpoint_engine.send_weights(per_tensor_param)
             return
 
@@ -688,7 +701,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 2. determine if we need a base weight sync (adapter path only)
         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-            layered_summon=self.layered_summon, base_sync_done=True
+            layered_summon=self.layered_summon,
+            base_sync_done=True,
+            global_steps=global_steps,
+            use_guide=use_guide,
+            guide_only=guide_only,
         )
 
         do_lora_base_sync = False
@@ -698,11 +715,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 3. sync weights: For SGLang, we need base first (when needed), then adapter/merged
         if do_lora_base_sync:
-            per_tensor_param_base, peft_config = self.actor.engine.get_per_tensor_param(
+            # Preserve the composed adapter config returned above. The base
+            # export can have a different rank and scaling.
+            per_tensor_param_base, base_peft_config = self.actor.engine.get_per_tensor_param(
                 layered_summon=self.layered_summon, base_sync_done=False
             )
             await self.rollout.update_weights(
-                per_tensor_param_base, peft_config=peft_config, base_sync_done=False, global_steps=global_steps
+                per_tensor_param_base,
+                peft_config=base_peft_config,
+                base_sync_done=False,
+                global_steps=global_steps,
             )
 
         await self.rollout.update_weights(

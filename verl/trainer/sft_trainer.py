@@ -429,7 +429,11 @@ class SFTTrainer:
                             torch.distributed.all_reduce(val_loss, op=torch.distributed.ReduceOp.AVG, group=dp_group)
 
                     if is_logging:
-                        metric = {"val/loss": val_loss.detach().item()}
+                        val_loss_value = val_loss.detach().item()
+                        metric = {
+                            "val/loss": val_loss_value,
+                            "val/perplexity": torch.exp(torch.clamp(val_loss.detach(), max=20)).item(),
+                        }
                         tracking.log(data=metric, step=global_step)
                         last_valid_metric = metric
                     torch.distributed.barrier()

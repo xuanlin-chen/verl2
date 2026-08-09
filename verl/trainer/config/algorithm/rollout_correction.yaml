@@ -10,6 +10,10 @@ rollout_is: null
 # - "lower_upper" string: IcePop bounds
 rollout_is_threshold: 2.0
 
+# Clamp, rather than reject, weights to lower_upper bounds. This implements the
+# symmetric token-IS clipping used by guide-only sampling.
+rollout_is_clip: false
+
 # RS aggregation level: null (disabled), e.g. "token_k1", "seq_sum_k1", "seq_mean_k3"
 rollout_rs: null
 

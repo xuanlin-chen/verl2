@@ -522,6 +522,7 @@ def compute_rollout_correction_weights(
     response_mask: torch.Tensor,
     rollout_is: str = "token",
     rollout_is_threshold: str | float = 2.0,
+    rollout_is_clip: bool = False,
     rollout_is_batch_normalize: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute importance sampling weights to correct for off-policy distribution shifts.
@@ -565,6 +566,8 @@ def compute_rollout_correction_weights(
         raise ValueError(f"Invalid rollout_is: {rollout_is}. Must be one of {valid_is_levels}.")
     rollout_is_threshold_upper, rollout_is_threshold_lower = _parse_rollout_is_threshold(rollout_is_threshold)
     use_icepop = rollout_is_threshold_lower is not None
+    if rollout_is_clip and rollout_is_threshold_lower is None:
+        raise ValueError("rollout_is_clip requires explicit lower_upper rollout_is_threshold bounds.")
 
     # Compute IS weights from log ratio (handles different aggregation levels)
     if rollout_is == "token":
@@ -589,9 +592,14 @@ def compute_rollout_correction_weights(
     # Zero out weights for padding tokens using response mask
     raw_rollout_is_weights = raw_rollout_is_weights * response_mask
 
-    # Apply TIS for a single upper bound and IcePop for a lower_upper string.
+    # Apply upper TIS, symmetric clipping, or IcePop rejection.
     if not use_icepop:
         rollout_is_weights = raw_rollout_is_weights.clamp(max=rollout_is_threshold_upper)
+    elif rollout_is_clip:
+        assert rollout_is_threshold_lower is not None
+        rollout_is_weights = raw_rollout_is_weights.clamp(
+            min=rollout_is_threshold_lower, max=rollout_is_threshold_upper
+        ) * response_mask
     else:
         assert rollout_is_threshold_lower is not None
         token_kept_mask = (raw_rollout_is_weights >= rollout_is_threshold_lower) & (
@@ -782,6 +790,7 @@ def compute_rollout_correction_and_rejection_mask(
     response_mask: torch.Tensor,
     rollout_is: Optional[str] = None,
     rollout_is_threshold: Optional[str | float] = 2.0,
+    rollout_is_clip: bool = False,
     rollout_is_batch_normalize: bool = False,
     rollout_rs: Optional[str] = None,
     rollout_rs_threshold: Optional[str | float] = None,
@@ -850,6 +859,7 @@ def compute_rollout_correction_and_rejection_mask(
             response_mask=response_mask,
             rollout_is=rollout_is,
             rollout_is_threshold=rollout_is_threshold,
+            rollout_is_clip=rollout_is_clip,
             rollout_is_batch_normalize=rollout_is_batch_normalize,
         )
         metrics.update(is_metrics)
@@ -1034,6 +1044,7 @@ def compute_rollout_correction_and_add_to_batch(
     # Get new API parameters directly from config
     rollout_is = rollout_corr_config.get("rollout_is", None)
     rollout_is_threshold = rollout_corr_config.get("rollout_is_threshold", 2.0)
+    rollout_is_clip = rollout_corr_config.get("rollout_is_clip", False)
     rollout_is_batch_normalize = rollout_corr_config.get("rollout_is_batch_normalize", False)
     rollout_rs = rollout_corr_config.get("rollout_rs", None)
     rollout_rs_threshold = rollout_corr_config.get("rollout_rs_threshold", None)
@@ -1045,6 +1056,7 @@ def compute_rollout_correction_and_add_to_batch(
         response_mask=batch.batch["response_mask"],
         rollout_is=rollout_is,
         rollout_is_threshold=rollout_is_threshold,
+        rollout_is_clip=rollout_is_clip,
         rollout_is_batch_normalize=rollout_is_batch_normalize,
         rollout_rs=rollout_rs,
         rollout_rs_threshold=rollout_rs_threshold,

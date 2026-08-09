@@ -36,6 +36,7 @@ from vllm.v1.engine.async_llm import AsyncLLM
 
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.device import get_resource_name, get_visible_devices_keyword, is_torch_npu_available
+from verl.utils.guide_lora import get_rollout_lora_rank
 from verl.utils.net_utils import get_free_port, is_valid_ipv6_address
 from verl.utils.profiler import DistProfiler, build_vllm_profiler_args
 from verl.utils.tokenizer import normalize_token_ids
@@ -331,15 +332,7 @@ class vLLMHttpServer:
             )
 
         # update lora-related args
-        lora_rank = self.model_config.lora.get("rank", 0)
-        if lora_rank <= 0:
-            lora_rank = (
-                self.model_config.lora_rank
-            )  # FIXME: fallback to lora_rank for now, we should unify lora settings.
-
-        if self.model_config.lora.get("merge", False):
-            lora_rank = 0
-
+        lora_rank = get_rollout_lora_rank(self.model_config)
         if lora_rank > 0:
             lora_args = {
                 "enable_lora": True,
